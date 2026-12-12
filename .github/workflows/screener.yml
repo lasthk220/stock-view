@@ -1,0 +1,115 @@
+# 주식검색기 자동 수집 — PC의 'PC 꺼도 자동 갱신 설정'이 만든 파일입니다. 고치지 마세요(설정·업데이트 때 덮어씁니다).
+# 비밀 정보는 이 파일에 없고 저장소 Settings > Secrets에 암호화돼 있습니다.
+name: 주식검색기 자동 수집
+run-name: ${{ github.event_name == 'schedule' && '예약 수집' || (inputs.tag == 'ext' && format('{0} 알람', inputs.mode)) || format('{0} {1}', inputs.mode, inputs.tag) }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run(수집) / test(접속 시험) / night(야간선물) / ping(알람 확인, 아무것도 안 함)"
+        required: false
+        default: "run"
+      tag:
+        description: "PC가 이 실행을 알아보는 표시(ext = 바깥 알람)"
+        required: false
+        default: ""
+  schedule:  # 한국 시간 = 세계 표준시(UTC) + 9시간. GitHub 예약 실행은 몇 분~수십 분 늦거나 드물게 건너뛸 수 있다
+    - cron: "27 22 * * 0-4"     # 월~금 07:27
+    - cron: "7,37 0-5 * * 1-5"  # 09:07 ~ 14:37, 30분마다
+    - cron: "7 6 * * 1-5"       # 15:07
+    - cron: "43 6 * * 1-5"      # 15:43 장 마감 뒤
+    - cron: "33 11 * * 1-5"     # 20:33 확정 자료(월간 추천 교체일 목록은 이 자료로 고정)
+    - cron: "13 21 * * 1-5"     # 화~토 06:13 지난밤 야간선물
+permissions:
+  contents: read
+concurrency:  # 수집은 한 번에 하나씩(겹치면 뒤의 것이 기다림). 알람 확인(ping)은 기다리는 수집을 밀어내지 않게 따로
+  group: ${{ inputs.mode == 'ping' && 'screener-ping' || 'screener' }}
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      TZ: Asia/Seoul
+      PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: 실행할지 확인
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          IN_MODE: ${{ inputs.mode }}
+          IN_TAG: ${{ inputs.tag }}
+          EXT_OK: "1"
+        run: |
+          # 바깥 알람(tag=ext)과 GitHub 예약(schedule)이 같은 시각에 둘 다 오면 한 번만 수집한다.
+          # PC가 시킨 실행은 언제나 수집한다. 확인이 안 되면(접속 실패 등) 수집하는 쪽으로 둔다.
+          go=1
+          if [ "$IN_MODE" = "ping" ]; then
+            go=0; echo "알람 확인용 실행입니다. 아무것도 하지 않고 끝냅니다."
+          elif [ "$IN_TAG" = "ext" ] && [ "$EXT_OK" != "1" ]; then
+            go=0; echo "GitHub 자동 수집이 꺼져 있어 바깥 알람을 무시합니다."
+          elif [ "$EVENT" = "schedule" ] || [ "$IN_TAG" = "ext" ]; then
+            last=$(curl -fsS -m 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" \
+              | python3 -c 'import json,sys; c=json.load(sys.stdin)["commit"]; print(c["committer"]["date"] if c["message"].startswith("검색기 20") else "")' 2>/dev/null || true)
+            ts=""
+            if [ -n "$last" ]; then ts=$(date -u -d "$last" +%s 2>/dev/null || true); fi
+            if [ -n "$ts" ]; then
+              age=$(( $(date -u +%s) - ts ))
+              if [ "$age" -ge -120 ] && [ "$age" -lt 900 ]; then
+                go=0; echo "$(( (age < 0 ? 0 : age) / 60 ))분 전에 이미 수집해 올렸으므로 건너뜁니다(같은 시각 중복 방지)."
+              fi
+            fi
+          fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+      - name: 검색기 프로그램 받기
+        if: ${{ steps.gate.outputs.go == '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/screener/krx_screener_data.py?ref=$GITHUB_REF_NAME" \
+            -o krx_screener_data.py
+          pipx install uv >/dev/null 2>&1 || python3 -m pip install --user --break-system-packages -q uv
+      - name: 지난 데이터 불러오기
+        if: ${{ steps.gate.outputs.go == '1' && inputs.mode != 'test' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: work
+          key: screener-${{ github.run_id }}
+          restore-keys: screener-
+      - name: 수집
+        if: ${{ steps.gate.outputs.go == '1' }}
+        timeout-minutes: 300
+        env:
+          KRX_ID: ${{ secrets.KRX_ID }}
+          KRX_PW: ${{ secrets.KRX_PW }}
+          PUB_TOKEN: ${{ secrets.PUB_TOKEN }}
+          PUB_PATH: ${{ secrets.PUB_PATH }}
+          DART_KEY: ${{ secrets.DART_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PAGE_KEY: ${{ secrets.PAGE_KEY }}
+          MODE: ${{ inputs.mode || (github.event.schedule == '13 21 * * 1-5' && 'night') || 'run' }}
+        run: |
+          cp krx_screener_data.py work/
+          cd work
+          rm -f save.flag .running notified.flag
+          uv run -q --python 3.12 krx_screener_data.py --actions "$MODE"
+      - name: 실패 알림
+        if: ${{ failure() && hashFiles('work/notified.flag') == '' }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -n "$NTFY_TOPIC" ]; then
+            printf '{"topic":"%s","title":"주식검색기 수집이 비정상 종료","message":"GitHub 실행이 중간에 멈췄습니다(시간 초과 등). 다음 예약 때 다시 시도합니다. 계속되면 PC에서 자가 진단을 실행하세요.","tags":["warning"]}' "$NTFY_TOPIC" \
+              | curl -fsS -m 20 -H "Content-Type: application/json" -d @- https://ntfy.sh >/dev/null || true
+          fi
+      - name: 데이터 저장
+        if: ${{ always() && hashFiles('work/save.flag') != '' }}
+        uses: actions/cache/save@v5
+        with:
+          path: work
+          key: screener-${{ github.run_id }}-${{ github.run_attempt }}
